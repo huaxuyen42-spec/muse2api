@@ -592,6 +592,9 @@ class VideoRequest(BaseModel):
     files: list | None = None
     image_url: Any = None
     reference_image: str | None = None
+    # FlowKit patch: pin one account; the task then runs exactly once on it
+    # (no rotation, no busy retry, no hedge) so the caller owns every retry.
+    account_id: str | None = None
 
 
 class ChatMessage(BaseModel):
@@ -1192,7 +1195,8 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | None = None,
                     reference_images: list[str] | None = None,
-                    on_acquired=None, on_account=None, on_queue=None, on_error=None) -> tuple[dict, str | None]:
+                    on_acquired=None, on_account=None, on_queue=None, on_error=None,
+                    strict_account: bool = False, on_send=None) -> tuple[dict, str | None]:
     if not any(a.get("enabled", True) and a.get("cookies") for a in store.accounts):
         raise MuseGenerationError("没有可用的生成账号，请检查账号池")
     queue_timeout = QUEUE_POLICY.settings()["queue_timeout"]
@@ -1213,7 +1217,8 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                                       on_progress, reference_image, reference_images,
                                       on_acquired=on_acquired, on_account=on_account,
                                       on_queue=on_queue, on_error=on_error,
-                                      queued=queued, queue_timeout=queue_timeout)
+                                      queued=queued, queue_timeout=queue_timeout,
+                                      strict_account=strict_account, on_send=on_send)
     finally:
         GEN_LOCK.release()
 
@@ -1298,7 +1303,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     reference_images: list[str] | None = None,
                     deadline=None, on_acquired=None, on_account=None,
                     on_queue=None, on_error=None, queued=0.0, queue_timeout=None,
-                    stop_event: threading.Event | None = None) -> tuple[dict, str | None]:
+                    stop_event: threading.Event | None = None,
+                    strict_account: bool = False, on_send=None) -> tuple[dict, str | None]:
     def cancelled() -> bool:
         return stop_event is not None and stop_event.is_set()
 
@@ -1331,6 +1337,9 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
         attempt_limit, busy_used, attempt, first_busy = 2, 0, -1, None
         while True:
             attempt += 1
+            if strict_account and attempt >= 1:
+                # Pinned caller decides retries; never resend or rotate here.
+                break
             busy = isinstance(last_exc, MuseServiceBusyError)
             if busy:
                 first_busy = first_busy or last_exc
@@ -1388,6 +1397,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     engine_kwargs["reference_images"] = refs
                 if stop_event is not None:
                     engine_kwargs["stop_event"] = stop_event
+                if on_send is not None:
+                    engine_kwargs["on_send"] = on_send
                 res = engine.generate(cur_acc["cookies"], prompt, expect=kind,
                                       timeout=remaining, expires=cur_acc.get("cookies_exp"),
                                       account_id=cur_acc["id"], on_progress=on_progress,
@@ -1692,32 +1703,107 @@ async def images_edits(request: Request, _=Depends(auth)):
 
 
 # ------------------------- 生视频（异步任务） -------------------------
+VIDEO_TASK_LOCK = threading.Lock()
+_REGION_RE = re.compile(r"国家|地区|country|region", re.I)
+_LIMIT_RE = re.compile(
+    r"上限|限额|次数|limit|reached|daily|per day|24\s*(?:h|hours?)|tomorrow|too many", re.I)
+
+
+def video_error_code(exc: BaseException, sent: bool) -> str:
+    """FlowKit patch: one stable code per failure so the caller can decide a retry.
+
+    Anything after the prompt may have reached Muse is never reported as NOT_SENT.
+    """
+    text = str(exc)
+    if isinstance(exc, MuseAuthError):
+        return "AUTH"
+    if not sent:
+        return "PROXY" if isinstance(exc, MuseProxyError) else "NOT_SENT"
+    if isinstance(exc, MuseServiceBusyError):
+        return "SERVICE_BUSY"
+    if isinstance(exc, MuseModelRefusalError):
+        if _REGION_RE.search(text):
+            return "REFUSAL_REGION"
+        if _LIMIT_RE.search(text):
+            return "LIMIT_REACHED"
+        return "REFUSAL_POLICY"
+    if "账号额度不足" in text:
+        return "QUOTA_EXHAUSTED"
+    if "等待生成超时" in text or "生成时限已到" in text:
+        return "TIMEOUT"
+    return "UNKNOWN_AFTER_SEND"
+
+
+def _video_task_response(task: dict) -> dict:
+    return {"id": task["id"], "task_id": task["id"], "object": "video.task",
+            "status": task["status"], "progress": task.get("progress", 10),
+            "created_at": task["created_at"], "account_id": task.get("account_id")}
+
+
 @app.post("/v1/videos")
 @app.post("/v1/videos/generations")
-async def create_video(req: VideoRequest, _=Depends(auth)):
+async def create_video(req: VideoRequest,
+                       idempotency_key: str | None = Header(default=None), _=Depends(auth)):
+    if not isinstance(idempotency_key, str):
+        idempotency_key = None  # direct (non-HTTP) callers get the Header default object
+    if idempotency_key and len(idempotency_key) > 256:
+        raise HTTPException(400, "Idempotency-Key too long")
+    key_hash = hashlib.sha256(idempotency_key.encode()).hexdigest() if idempotency_key else None
+    request_hash = hashlib.sha256(json.dumps(
+        req.model_dump(), sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+    if key_hash:
+        with VIDEO_TASK_LOCK:
+            for existing in list(store.tasks.values()):
+                if existing.get("video_request_key") == key_hash:
+                    if existing.get("video_request_hash") != request_hash:
+                        raise HTTPException(409, "Idempotency-Key reused with different request")
+                    return _video_task_response(existing)
+    if req.account_id:
+        pinned = store.get_account(req.account_id)
+        if not pinned or not pinned.get("enabled", True) or not pinned.get("cookies"):
+            raise HTTPException(409, "account_id not found, disabled or without cookies")
+
     ref_images = await asyncio.to_thread(
         _prepare_reference_images, _video_references(req))
 
     prompt = build_video_prompt(req, _reference_kinds(ref_images))
     timeout = req.timeout or CFG.video_timeout
-    task = store.create_task("video", req.prompt)
-    store.update_task(task["id"], api_prompt=prompt, queue_elapsed=0.0)
-
-    store.update_task(task["id"], progress=10)
+    with VIDEO_TASK_LOCK:
+        if key_hash:
+            # Re-check: a concurrent duplicate may have been admitted meanwhile.
+            for existing in list(store.tasks.values()):
+                if existing.get("video_request_key") == key_hash:
+                    if existing.get("video_request_hash") != request_hash:
+                        raise HTTPException(409, "Idempotency-Key reused with different request")
+                    return _video_task_response(existing)
+        task = store.create_task("video", req.prompt)
+        store.update_task(task["id"], api_prompt=prompt, queue_elapsed=0.0, progress=10,
+                          account_id=req.account_id, sent=False,
+                          video_request_key=key_hash, video_request_hash=request_hash)
+    tid = task["id"]
+    strict = bool(req.account_id)
 
     def worker():
-        timing = TaskTiming(store, task["id"])
+        timing = TaskTiming(store, tid)
+        sent = [False]
+
         def _on_acquired():
             timing.acquired()
-            store.update_task(task["id"], progress=15)
+            store.update_task(tid, progress=15)
+
+        def _on_send():
+            sent[0] = True
+            store.update_task(tid, sent=True)
         try:
             def prog_cb(p):
-                store.update_task(task["id"], progress=p)
-            res, acc_id = _run_generation(prompt, "video", timeout, on_progress=prog_cb,
-                                          reference_images=ref_images, on_acquired=_on_acquired, on_account=timing.account,
-                on_queue=timing.queued, on_error=timing.error)
+                store.update_task(tid, progress=p)
+            res, acc_id = _run_generation(prompt, "video", timeout, account_id=req.account_id,
+                                          on_progress=prog_cb, reference_images=ref_images,
+                                          on_acquired=_on_acquired, on_account=timing.account,
+                                          on_queue=timing.queued, on_error=timing.error,
+                                          strict_account=strict, on_send=_on_send)
             vurl = media_url(res["filename"])
-            store.update_task(task["id"], status="completed", progress=100, account=acc_id,
+            store.update_task(tid, status="completed", progress=100, account=acc_id,
                               **timing.finish(),
                               url=vurl,
                               video={"url": vurl},
@@ -1725,12 +1811,12 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
                                       "filename": res["filename"],
                                       "bytes": res["size"], "kind": res["kind"]})
         except Exception as exc:  # noqa: BLE001
-            store.update_task(task["id"], status="failed",
-                              **timing.finish(), error=str(exc))
+            store.update_task(tid, status="failed", **timing.finish(), error=str(exc),
+                              error_code=video_error_code(exc, sent[0]),
+                              error_class=type(exc).__name__)
 
     threading.Thread(target=worker, daemon=True).start()
-    return {"id": task["id"], "task_id": task["id"], "object": "video.task", "status": "queued",
-            "progress": 10, "created_at": task["created_at"]}
+    return _video_task_response(store.get_task(tid))
 
 
 @app.get("/v1/videos/{task_id}")
@@ -2129,7 +2215,12 @@ def admin_status(_=Depends(auth)):
 # ------------------------- 管理：账号池 -------------------------
 @app.get("/admin/accounts")
 def list_accounts(_=Depends(auth)):
-    return {"accounts": store.list_accounts(), "stats": store.stats()}
+    with ACCOUNT_POOL.cond:
+        busy = set(ACCOUNT_POOL.busy_accounts)
+    accounts = store.list_accounts()
+    for account in accounts:
+        account["busy"] = account.get("id") in busy  # FlowKit patch: real slot state
+    return {"accounts": accounts, "stats": store.stats()}
 
 
 @app.post("/admin/accounts")
@@ -3067,7 +3158,11 @@ async def admin_repo_push(payload: dict = Body(default={}), _=Depends(auth)):
 async def _startup():
     for task in list(store.tasks.values()):
         if task.get("kind") in ("image", "video") and task.get("status") in ("queued", "processing"):
-            store.update_task(task["id"], status="failed", error="服务重启中断了任务，请重新提交")
+            # FlowKit patch: a prompt may already be running on Muse; never call it NOT_SENT
+            # unless the task recorded that sending had not started.
+            code = "NOT_SENT" if task.get("sent") is False else "INTERRUPTED"
+            store.update_task(task["id"], status="failed", error="服务重启中断了任务，请重新提交",
+                              error_code=code)
     if _seed_overload_from_tasks(store.list_tasks(200)):
         log.warning("【并行生成】最近的任务遇到过 muse.ai 过载，视频将先按并行模式生成")
     if not CFG.api_key:
