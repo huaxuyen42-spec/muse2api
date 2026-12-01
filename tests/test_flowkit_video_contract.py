@@ -11,10 +11,25 @@ import sys
 import tempfile
 import threading
 import time
+from unicodedata import normalize
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+
+# Error excerpts from the ten screenshots, in order and without product details.
+VI_REGION_REPLIES = (
+    "Hệ thống báo video generation không khả dụng với tài khoản này ở quốc gia/khu vực hiện tại.",
+    "Công cụ tạo video vẫn đang bị chặn với lỗi 403: video generation không khả dụng cho tài khoản này ở quốc gia/khu vực hiện tại.",
+    "Công cụ tạo video vẫn đang bị chặn với lỗi 403: video generation không khả dụng cho tài khoản này ở quốc gia/khu vực hiện tại.",
+    "Công cụ tạo video vừa báo lỗi 403: video generation không khả dụng cho tài khoản này ở quốc gia/khu vực hiện tại.",
+    "Xin lỗi, clip này mình không tạo được: hệ thống vừa báo tạo video không khả dụng cho tài khoản này ở quốc gia/khu vực hiện tại.",
+    "Hệ thống vừa báo tạo video không khả dụng cho tài khoản này ở quốc gia/khu vực hiện tại.",
+    "Lý do là tạo video hiện không khả dụng với tài khoản này ở khu vực hiện tại, đây là giới hạn cố định chứ không phải lỗi tạm thời.",
+    "Lý do là tạo video hiện không khả dụng với tài khoản này ở khu vực hiện tại, đây là giới hạn cố định chứ không phải lỗi tạm thời.",
+    "Lý do là tạo video hiện không khả dụng với tài khoản này ở khu vực hiện tại, đây là giới hạn cố định chứ không phải lỗi tạm thời.",
+    "Hệ thống báo tạo video không khả dụng với tài khoản này ở quốc gia/khu vực hiện tại.",
+)
 
 
 class Response:
@@ -131,6 +146,7 @@ async def main(home):
         cases = [
             ("busy", True, "service overloaded 503", "SERVICE_BUSY"),
             ("refuse", True, "Could not generate that video, it isn't available in your country or region", "REFUSAL_REGION"),
+            ("refuse", True, "视频生成在您当前国家/地区不可用，重试也无法解决。", "REFUSAL_REGION"),
             ("refuse", True, "You have reached your daily video limit, try again tomorrow", "LIMIT_REACHED"),
             ("refuse", True, "Hết giới hạn tạo video 24 giờ rồi, nên video này chưa tạo được.", "LIMIT_REACHED"),
             ("refuse", True, "Video generation failed due to daily budget limit", "LIMIT_REACHED"),
@@ -138,18 +154,25 @@ async def main(home):
             ("refuse", True, "I can't create that because it violates policy", "REFUSAL_POLICY"),
             ("refuse", True, "I can't create that video because it exceeds the content length limit", "REFUSAL_POLICY"),
             ("refuse", True, "Không thể tạo video do chính sách nội dung. Bối cảnh diễn ra trong 24 giờ.", "REFUSAL_POLICY"),
+            ("refuse", True, "Lỗi 403: không có quyền truy cập.", "REFUSAL_POLICY"),
+            ("refuse", True, "Không tạo được video do chính sách nội dung. Cảnh quay ở khu vực hiện tại.", "REFUSAL_POLICY"),
+            ("refuse", True, "Tạo video không khả dụng do hết quota. Khu vực hiện tại: Việt Nam.", "REFUSAL_POLICY"),
             ("error", True, "账号额度不足", "QUOTA_EXHAUSTED"),
             ("error", True, "等待生成超时，未出现新的生成结果", "TIMEOUT"),
             ("error", True, "提示词没有发出去（1 个附件 仍在输入框里）", "UNKNOWN_AFTER_SEND"),
             ("error", False, "找不到上传控件，已停止生成", "NOT_SENT"),
             ("auth", False, "会话认证失败", "AUTH"),
         ]
+        cases += [("refuse", True, text, "REFUSAL_REGION") for text in VI_REGION_REPLIES]
+        cases.append(("refuse", True, normalize("NFD", "Tạo video không được hỗ trợ ở quốc gia hiện tại."),
+                      "REFUSAL_REGION"))
         for outcome, send_first, text, code in cases:
             reset({"one": (outcome, send_first, text)})
             r = await submit({"account_id": ids["one"]})
             task = wait_terminal(m, r.json()["id"])
             assert task["status"] == "failed", task
-            assert task["error_code"] == code, (code, task)
+            detail = (await call(m.app, "GET", f"/v1/videos/{task['id']}")).json()
+            assert detail["error_code"] == code, (text, code, detail["error_code"])
             assert task["sent"] is send_first, task
             assert calls == ["one"], (code, calls)
             m.store.mark(ids["one"], True, "")
@@ -163,6 +186,7 @@ async def main(home):
         with m._OVERLOAD_LOCK:
             m._last_overload = 0.0
         print("PASS: pinned failures run once and carry a stable error_code + sent flag")
+        print(f"PASS: {len(VI_REGION_REPLIES)} Vietnamese region samples from screenshots")
 
         # 3. Unknown or disabled account is refused before a task exists.
         before = len(m.store.tasks)

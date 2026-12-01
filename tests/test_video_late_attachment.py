@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 import sys
+import unicodedata
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,9 +18,9 @@ def load_waiter(path):
     tree = ast.parse(Path(path).read_text(encoding="utf-8"))
     engine = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MuseEngine")
     names = {"_wait_attachment", "_clean_model_text", "_media_refusal_text", "_media_status_pending",
-             "_media_service_busy"}
+             "_media_service_busy", "video_region_vi_text"}
     methods = [n for n in engine.body if (isinstance(n, ast.FunctionDef) and n.name in names) or (
-        isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id.startswith("_SERVICE_BUSY")
+        isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id.startswith(("_SERVICE_BUSY", "_VIDEO_REGION_VI"))
                                           for t in n.targets))]
     module = ast.Module(body=[
         ast.ClassDef(name="MuseGenerationError", bases=[ast.Name(id="RuntimeError", ctx=ast.Load())],
@@ -30,12 +31,13 @@ def load_waiter(path):
                      keywords=[], body=[ast.Pass()], decorator_list=[]),
         ast.ClassDef(name="Waiter", bases=[], keywords=[], body=methods, decorator_list=[]),
     ], type_ignores=[])
-    scope = {"re": re, "json": json}
+    scope = {"re": re, "json": json, "unicodedata": unicodedata}
     exec(compile(ast.fix_missing_locations(module), str(path), "exec"), scope)
     return scope
 
 
-def scenario(source, text, ready_at=25, timeout=90, later_text=None, stop_until=0, cover=False):
+def scenario(source, text, ready_at=25, timeout=90, later_text=None, stop_until=0, cover=False,
+             agent_count=1, tail=None):
     scope = load_waiter(source)
     clock = SimpleNamespace(now=0.0)
     def sleep(seconds):
@@ -44,10 +46,11 @@ def scenario(source, text, ready_at=25, timeout=90, later_text=None, stop_until=
     waiter = scope["Waiter"]()
     def state(_script):
         current = later_text[1] if later_text and clock.now >= later_text[0] else text
-        return json.dumps({"cnt": 1, "txt": current, "tail": current,
+        return json.dumps({"cnt": agent_count, "txt": current, "tail": current if tail is None else tail,
                            "stop": clock.now < stop_until, "path": "/thread/fixture"})
     waiter.page = SimpleNamespace(js=state)
     waiter._scroll_bottom = lambda: None
+    waiter._composer_unsent = lambda: False
     def attachments():
         if ready_at is not None and clock.now >= ready_at:
             return [{"tid": "hatch-chat-attachment-presentation-video", "src": "blob:result",
@@ -81,6 +84,10 @@ def cases(source):
     refusal = "视频没生成成功：你这个账号所在的国家/地区目前不支持视频生成。"
     result["explicit_refusal"] = scenario(source, refusal)
     result["claim_then_refusal"] = scenario(source, cn, later_text=(12, refusal))
+    vi = "Lý do là tạo video hiện không khả dụng với tài khoản này ở khu vực hiện tại."
+    result["vi_refusal_after_long_text"] = scenario(source, "Mô tả. " * 40 + "\n" + vi)
+    result["vi_refusal_in_old_reply"] = scenario(source, vi, agent_count=0, stop_until=10, ready_at=35)
+    result["vi_refusal_in_page_tail"] = scenario(source, "", agent_count=0, tail=vi, stop_until=10, ready_at=35)
     for label, text in (
         ("negated_cn", "视频没有生成成功，请重新尝试。"),
         ("negated_en", "The video has not been generated successfully. Please try again."),
@@ -109,9 +116,13 @@ def main():
             assert item["outcome"] == "timeout" and 45 <= item["elapsed"] < 46, (name, item)
         elif name == "stop_lifecycle":
             assert item["outcome"] == "video" and item["elapsed"] >= 30, (name, item)
+        elif name in ("vi_refusal_in_old_reply", "vi_refusal_in_page_tail"):
+            assert item["outcome"] == "video" and item["elapsed"] >= 35, (name, item)
         else:
             assert item["outcome"] == "MuseModelRefusalError", (name, item)
             assert item["elapsed"] < 25, (name, item)
+            if name == "vi_refusal_after_long_text":
+                assert "không khả dụng với tài khoản này ở khu vực hiện tại" in item["error"], item
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     print(f"PASS: {len(result)} late-video, deadline, cover and refusal cases")
 

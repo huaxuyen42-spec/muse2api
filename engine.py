@@ -1376,7 +1376,12 @@ class MuseEngine:
 
             refusal_source = cur_txt if cur_cnt > base_agent_cnt else (
                 tail if seen_stop and not has_stop and elapsed > 20.0 else "")
-            refusal = self._media_refusal_text(refusal_source, expect)
+            # A Vietnamese restriction must come from this turn's agent reply,
+            # not the page tail (which can contain prompts and older replies).
+            region_vi = (
+                self.video_region_vi_text(cur_txt) if expect == "video" and cur_cnt > base_agent_cnt else ""
+            )
+            refusal = region_vi or self._media_refusal_text(refusal_source, expect)
             if refusal and not has_stop and len(atts) <= base_att_cnt:
                 if refusal == refusal_last:
                     refusal_stable += 1
@@ -1422,6 +1427,22 @@ class MuseEngine:
     def _clean_model_text(text: str, limit: int = 240) -> str:
         clean = re.sub(r"\s+", " ", text or "").strip()
         return clean[:limit]
+
+    _VIDEO_REGION_VI_RE = re.compile(
+        r"(?:^|[.!?]\s+|\bhệ\s+thống\s+(?:vừa\s+)?báo\s+|\blỗi\s+403\s*:\s*|\blý\s+do\s+là\s+)"
+        r"(?P<reason>(?:tạo\s+video|video\s+generation)\s+(?:hiện\s+)?"
+        r"(?:không\s+khả\s+dụng|không\s+được\s+hỗ\s+trợ)\s+"
+        r"(?:(?:cho|với)\s+tài\s+khoản\s+này\s+)?(?:ở|tại)\s+"
+        r"(?:quốc\s+gia\s*/\s*khu\s+vực|quốc\s+gia|khu\s+vực)\s+(?:hiện\s+tại|này))\b",
+        re.I,
+    )
+
+    @classmethod
+    def video_region_vi_text(cls, text: str) -> str:
+        clean = re.sub(r"\s+", " ", unicodedata.normalize("NFC", text or "")).strip()
+        # Refusal exceptions add a prefix before the extracted reason.
+        match = cls._VIDEO_REGION_VI_RE.search(clean.removeprefix("模型未生成媒体，仅返回文本: "))
+        return match["reason"] if match else ""
 
     @staticmethod
     def _media_status_pending(text: str) -> bool:

@@ -1747,7 +1747,7 @@ def video_error_code(exc: BaseException, sent: bool) -> str:
     if isinstance(exc, MuseServiceBusyError):
         return "SERVICE_BUSY"
     if isinstance(exc, MuseModelRefusalError):
-        if _REGION_RE.search(text):
+        if _REGION_RE.search(text) or MuseEngine.video_region_vi_text(text):
             return "REFUSAL_REGION"
         if _LIMIT_RE.search(normalize("NFC", text)):
             return "LIMIT_REACHED"
