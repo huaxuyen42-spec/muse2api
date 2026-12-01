@@ -132,7 +132,12 @@ async def main(home):
             ("busy", True, "service overloaded 503", "SERVICE_BUSY"),
             ("refuse", True, "Could not generate that video, it isn't available in your country or region", "REFUSAL_REGION"),
             ("refuse", True, "You have reached your daily video limit, try again tomorrow", "LIMIT_REACHED"),
+            ("refuse", True, "Hết giới hạn tạo video 24 giờ rồi, nên video này chưa tạo được.", "LIMIT_REACHED"),
+            ("refuse", True, "Video generation failed due to daily budget limit", "LIMIT_REACHED"),
+            ("refuse", True, "24-hour video generation limit reached", "LIMIT_REACHED"),
             ("refuse", True, "I can't create that because it violates policy", "REFUSAL_POLICY"),
+            ("refuse", True, "I can't create that video because it exceeds the content length limit", "REFUSAL_POLICY"),
+            ("refuse", True, "Không thể tạo video do chính sách nội dung. Bối cảnh diễn ra trong 24 giờ.", "REFUSAL_POLICY"),
             ("error", True, "账号额度不足", "QUOTA_EXHAUSTED"),
             ("error", True, "等待生成超时，未出现新的生成结果", "TIMEOUT"),
             ("error", True, "提示词没有发出去（1 个附件 仍在输入框里）", "UNKNOWN_AFTER_SEND"),
@@ -148,6 +153,13 @@ async def main(home):
             assert task["sent"] is send_first, task
             assert calls == ["one"], (code, calls)
             m.store.mark(ids["one"], True, "")
+        reset({"one": ("refuse", True, "Daily video limit reached. Resets at 2030-01-02T09:00:00+07:00.")})
+        r = await submit({"account_id": ids["one"]})
+        task = wait_terminal(m, r.json()["id"])
+        detail = (await call(m.app, "GET", f"/v1/videos/{task['id']}")).json()
+        assert detail["error_code"] == "LIMIT_REACHED"
+        assert detail["video_limit_reset_at"] == "2030-01-02T02:00:00Z"
+        assert m.video_limit_reset_at("Resets at 2030-01-02T09:00:00") is None
         with m._OVERLOAD_LOCK:
             m._last_overload = 0.0
         print("PASS: pinned failures run once and carry a stable error_code + sent flag")

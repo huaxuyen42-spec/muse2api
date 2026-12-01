@@ -42,6 +42,8 @@ import threading
 import time
 import uuid
 import zipfile
+from datetime import datetime, timezone
+from unicodedata import normalize
 
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -1706,7 +1708,30 @@ async def images_edits(request: Request, _=Depends(auth)):
 VIDEO_TASK_LOCK = threading.Lock()
 _REGION_RE = re.compile(r"国家|地区|country|region", re.I)
 _LIMIT_RE = re.compile(
-    r"上限|限额|次数|limit|reached|daily|per day|24\s*(?:h|hours?)|tomorrow|too many", re.I)
+    r"\b(?:hết|đạt|chạm|vượt)\s+(?:(?:đến|mức|ngưỡng)\s+)?(?:giới hạn|hạn mức)\s+"
+    r"(?:tạo|sinh)\s+video\s+(?:trong\s+)?(?:24\s*giờ|hằng ngày|hàng ngày|mỗi ngày)\b"
+    r"|\bdaily (?:video (?:generation )?|budget )?(?:limit|quota)\s+(?:has been )?reached\b"
+    r"|\b(?:reached|hit|exceeded)\s+(?:(?:your|the)\s+)?daily (?:video (?:generation )?|budget )?(?:limit|quota)\b"
+    r"|\bvideo generation (?:failed due to|blocked by)\s+(?:the\s+)?daily (?:budget |video )?(?:limit|quota)\b"
+    r"|\b24[- ]hour video (?:generation )?(?:limit|quota) (?:has been )?reached\b"
+    r"|\bblocked video generation pending 24[- ]hour limit reset\b"
+    r"|(?:每日|每天|24\s*小时)(?:的)?(?:视频)?(?:生成)?(?:次数|额度|限额|上限).{0,12}(?:已达|已用完|耗尽|达到上限)"
+    r"|(?:视频|影片)(?:生成)?(?:次数|额度|限额).{0,12}(?:达到上限|已用完)", re.I)
+_VIDEO_RESET_RE = re.compile(
+    r"(?:\bresets? at\s*:?\s*|\bđặt lại lúc\s*:?\s*|重置时间\s*[:：]?\s*)"
+    r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))"
+    r"(?![\w:+-])", re.I)
+
+
+def video_limit_reset_at(text: str) -> str | None:
+    match = _VIDEO_RESET_RE.search(normalize("NFC", text))
+    if not match:
+        return None
+    try:
+        instant = datetime.fromisoformat(match[1].replace("z", "Z").replace("Z", "+00:00"))
+        return instant.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    except (ValueError, OverflowError):
+        return None
 
 
 def video_error_code(exc: BaseException, sent: bool) -> str:
@@ -1724,7 +1749,7 @@ def video_error_code(exc: BaseException, sent: bool) -> str:
     if isinstance(exc, MuseModelRefusalError):
         if _REGION_RE.search(text):
             return "REFUSAL_REGION"
-        if _LIMIT_RE.search(text):
+        if _LIMIT_RE.search(normalize("NFC", text)):
             return "LIMIT_REACHED"
         return "REFUSAL_POLICY"
     if "账号额度不足" in text:
@@ -1811,8 +1836,11 @@ async def create_video(req: VideoRequest,
                                       "filename": res["filename"],
                                       "bytes": res["size"], "kind": res["kind"]})
         except Exception as exc:  # noqa: BLE001
+            code = video_error_code(exc, sent[0])
+            reset_at = video_limit_reset_at(str(exc)) if code == "LIMIT_REACHED" else None
             store.update_task(tid, status="failed", **timing.finish(), error=str(exc),
-                              error_code=video_error_code(exc, sent[0]),
+                              error_code=code,
+                              **({"video_limit_reset_at": reset_at} if reset_at else {}),
                               error_class=type(exc).__name__)
 
     threading.Thread(target=worker, daemon=True).start()
